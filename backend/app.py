@@ -4,7 +4,8 @@ from flask import Flask, jsonify
 from flask_cors import CORS
 from dotenv import load_dotenv
 
-from config import get_config
+from config import BASE_DIR, get_config
+from database.csv_loader import load_csv_to_database
 from database.connection import init_db
 from routes import register_routes
 from services.live_data_service import live_data_service
@@ -21,6 +22,19 @@ def create_app():
 
     CORS(app, resources={r"/api/*": {"origins": os.getenv("CORS_ORIGINS", "*")}})
     init_db(app)
+
+    with app.app_context():
+        try:
+            from models.station import Station
+
+            if Station.query.count() == 0:
+                csv_path = BASE_DIR / "data" / "merged_2023_aqi.csv"
+                if csv_path.is_file():
+                    app.logger.info("No station history found; loading historic data from %s", csv_path)
+                    load_csv_to_database(csv_path)
+        except Exception as exc:
+            app.logger.warning("Failed to seed historic AQI data: %s", exc)
+
     register_routes(app)
 
     @app.get("/")

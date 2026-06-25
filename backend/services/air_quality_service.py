@@ -218,6 +218,26 @@ class AirQualityService:
 
         return trend
 
+    def _find_nearest_station_with_data(self, latitude: float, longitude: float) -> Station | None:
+        stations = Station.query.all()
+        nearest = None
+        best_distance = None
+        for station in stations:
+            latest = (
+                AQIData.query.filter(AQIData.station_id == station.id)
+                .order_by(AQIData.date.desc())
+                .first()
+            )
+            if not latest:
+                continue
+            dist = (self._as_float(station.latitude) - latitude) ** 2 + (
+                self._as_float(station.longitude) - longitude
+            ) ** 2
+            if best_distance is None or dist < best_distance:
+                nearest = station
+                best_distance = dist
+        return nearest
+
     def get_station_monthly_trend(self, station_name: str) -> list[dict]:
         station = self._get_station(station_name)
         if not station:
@@ -228,6 +248,15 @@ class AirQualityService:
             .order_by(AQIData.date.asc())
             .all()
         )
+
+        if not rows:
+            fallback_station = self._find_nearest_station_with_data(station.latitude, station.longitude)
+            if fallback_station and fallback_station.id != station.id:
+                rows = (
+                    AQIData.query.filter(AQIData.station_id == fallback_station.id)
+                    .order_by(AQIData.date.asc())
+                    .all()
+                )
 
         monthly_values: dict[int, list[float]] = {month: [] for month in range(1, 13)}
         for row in rows:
