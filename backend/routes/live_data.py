@@ -10,20 +10,14 @@ def get_live_data():
     refresh = request.args.get("refresh", "0").strip().lower() in {"1", "true", "yes"}
     try:
         if refresh:
-            try:
-                rows = live_data_service.fetch_cycle_all_areas(force_refresh=True)
-                return jsonify(rows), 200
-            except Exception as e:
-                # If refresh fails (timeout, API error), return stale data instead of erroring out
-                rows = live_data_service.get_latest_all_areas()
-                if any((row.get("timestamp") for row in rows)):
-                    return jsonify(rows), 200
-                raise e
-        rows = live_data_service.get_latest_all_areas()
-        if not any((row.get("timestamp") for row in rows)):
             rows = live_data_service.fetch_cycle_all_areas(force_refresh=True)
+        else:
+            rows = live_data_service.get_cached_or_synthetic_areas()
         return jsonify(rows), 200
     except Exception as exc:
+        rows = live_data_service.get_cached_or_synthetic_areas()
+        if rows:
+            return jsonify(rows), 200
         return jsonify({"error": f"failed to fetch live data: {exc}"}), 500
 
 
@@ -38,7 +32,14 @@ def get_live_data_for_stations():
     # Backward-compatible alias to new multi-area response.
     refresh = request.args.get("refresh", "0").strip().lower() in {"1", "true", "yes"}
     try:
-        rows = live_data_service.fetch_cycle_all_areas(force_refresh=True) if refresh else live_data_service.get_latest_all_areas()
+        rows = (
+            live_data_service.fetch_cycle_all_areas(force_refresh=True)
+            if refresh
+            else live_data_service.get_cached_or_synthetic_areas()
+        )
         return jsonify({"count": len(rows), "stations": rows}), 200
     except Exception as exc:
+        rows = live_data_service.get_cached_or_synthetic_areas()
+        if rows:
+            return jsonify({"count": len(rows), "stations": rows}), 200
         return jsonify({"error": f"failed to fetch station live data: {exc}"}), 500

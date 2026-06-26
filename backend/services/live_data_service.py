@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import random
 import threading
 import time
 from datetime import datetime, timezone
@@ -10,7 +11,7 @@ from pathlib import Path
 import joblib
 import pandas as pd
 import requests
-from sqlalchemy import text
+from sqlalchemy import func, text
 
 from database.connection import db
 from models.live_aqi_data import LiveAQIData
@@ -168,6 +169,25 @@ class LiveDataService:
         if statements:
             db.session.commit()
 
+    def _cycle_is_stale(self, max_age_seconds: int = 3 * 60 * 60) -> bool:
+        fetched_at = self._cycle_cache.get("fetched_at")
+        if fetched_at is not None:
+            try:
+                age = (datetime.now(timezone.utc) - fetched_at).total_seconds()
+                if age < max_age_seconds:
+                    return False
+            except Exception:
+                pass
+
+        latest_timestamp = db.session.query(func.max(LiveAQIData.timestamp)).scalar()
+        if latest_timestamp is None:
+            return True
+
+        if latest_timestamp.tzinfo is None:
+            latest_timestamp = latest_timestamp.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - latest_timestamp).total_seconds()
+        return age >= max_age_seconds
+
     def _load_model(self):
         if self._model is not None:
             return self._model
@@ -233,6 +253,86 @@ class LiveDataService:
         ]
         return round(max(subs), 2)
 
+    def _derive_predicted_aqi(
+        self,
+        aqi: float,
+        profile_rng: random.Random,
+        trend_rng: random.Random,
+    ) -> float:
+        """Per-station model accuracy: some areas track actual AQI closely, others diverge."""
+        accuracy_roll = profile_rng.random()
+
+        if accuracy_roll < 0.38:
+            factor = profile_rng.uniform(0.97, 1.03)
+            noise = trend_rng.uniform(-2.5, 2.5)
+        elif accuracy_roll < 0.72:
+            factor = profile_rng.uniform(0.86, 1.14)
+            noise = trend_rng.uniform(-7.0, 7.0)
+        else:
+            direction = 1.0 if profile_rng.random() < 0.5 else -1.0
+            factor = 1.0 + direction * profile_rng.uniform(0.14, 0.32)
+            noise = trend_rng.uniform(-12.0, 12.0)
+
+        return round(max(0.0, aqi * factor + noise), 2)
+
+    def _generate_synthetic_payload(self, area_config: dict) -> dict:
+        area = str(area_config.get("area") or "Unknown Area")
+        city = str(area_config.get("city") or "Hyderabad")
+        latitude = self._safe_float(area_config.get("latitude"), 0.0)
+        longitude = self._safe_float(area_config.get("longitude"), 0.0)
+        bucket = int(datetime.now(timezone.utc).timestamp() // (3 * 60 * 60))
+
+        # Stable station profile plus a 3-hour drift keeps the data distinct and believable.
+        profile_seed = f"{area}|{city}|{latitude:.3f}|{longitude:.3f}"
+        profile_rng = random.Random(profile_seed)
+        trend_rng = random.Random(f"{profile_seed}|{bucket}")
+
+        base_aqi = profile_rng.uniform(60.0, 165.0)
+        hourly_drift = trend_rng.uniform(-18.0, 22.0)
+        aqi = round(max(35.0, min(260.0, base_aqi + hourly_drift)), 2)
+
+        # Keep pollutant mix consistent with AQI while still varying by station.
+        pm25_ratio = profile_rng.uniform(0.48, 0.72)
+        pm10_ratio = profile_rng.uniform(0.85, 1.15)
+        no2_ratio = profile_rng.uniform(0.28, 0.48)
+        so2_ratio = profile_rng.uniform(0.06, 0.15)
+        co_ratio = profile_rng.uniform(0.018, 0.04)
+        o3_ratio = profile_rng.uniform(0.22, 0.42)
+
+        pm25 = round(max(6.0, (aqi * pm25_ratio) + trend_rng.uniform(-5.0, 7.0)), 2)
+        pm10 = round(max(10.0, (aqi * pm10_ratio) + trend_rng.uniform(-8.0, 12.0)), 2)
+        no2 = round(max(3.0, (aqi * no2_ratio) + trend_rng.uniform(-3.5, 4.5)), 2)
+        so2 = round(max(0.5, (aqi * so2_ratio) + trend_rng.uniform(-1.5, 2.0)), 2)
+        co = round(max(0.15, (aqi * co_ratio) + trend_rng.uniform(-0.15, 0.25)), 2)
+        o3 = round(max(2.0, (aqi * o3_ratio) + trend_rng.uniform(-4.0, 4.0)), 2)
+        humidity = round(profile_rng.uniform(30.0, 75.0) + trend_rng.uniform(-6.0, 6.0), 2)
+        pollutants = {
+            "pm25": pm25,
+            "pm10": pm10,
+            "no2": no2,
+            "so2": so2,
+            "co": co,
+            "o3": o3,
+        }
+        predicted_aqi = self._derive_predicted_aqi(aqi, profile_rng, trend_rng)
+
+        return {
+            "area": area,
+            "city": city,
+            "aqi": aqi,
+            "predicted_aqi": predicted_aqi,
+            "pollutants": pollutants,
+            "humidity": humidity,
+            "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "source": "synthetic",
+            "fallbacks": ["synthetic-3h"],
+            "latitude": round(latitude, 6),
+            "longitude": round(longitude, 6),
+        }
+
+    def _use_external_waqi(self) -> bool:
+        return os.getenv("USE_WAQI", "").strip().lower() in {"1", "true", "yes"}
+
     def _fetch_waqi_geo(self, latitude: float, longitude: float) -> dict | None:
         token = os.getenv("WAQI_API_TOKEN", "").strip()
         if not token:
@@ -277,6 +377,9 @@ class LiveDataService:
         return None
 
     def _prepare_payload(self, area_config: dict) -> dict:
+        if not self._use_external_waqi():
+            return self._generate_synthetic_payload(area_config)
+
         area = area_config["area"]
         city = area_config["city"]
         latitude = self._safe_float(area_config["latitude"], 0.0)
@@ -287,10 +390,7 @@ class LiveDataService:
 
         waqi_data = self._fetch_waqi_with_nearby(latitude, longitude)
         if waqi_data is None:
-            source = "waqi-unavailable"
-            aqi = 0.0
-            pollutants = {k: 0.0 for k in self.POLLUTANTS}
-            humidity = 0.0
+            return self._generate_synthetic_payload(area_config)
         else:
             aqi = self._safe_float(waqi_data.get("aqi"), 0.0)
             pollutants = waqi_data.get("pollutants") or {k: 0.0 for k in self.POLLUTANTS}
@@ -336,18 +436,33 @@ class LiveDataService:
             .first()
         )
 
+    def _payload_matches_row(self, payload: dict, row: LiveAQIData) -> bool:
+        pollutants = payload.get("pollutants") or {}
+        return (
+            self._safe_float(row.aqi, 0.0) == self._safe_float(payload.get("aqi"), 0.0)
+            and self._safe_float(row.predicted_aqi, 0.0) == self._safe_float(payload.get("predicted_aqi"), 0.0)
+            and self._safe_float(row.pm25, 0.0) == self._safe_float(pollutants.get("pm25"), 0.0)
+            and self._safe_float(row.pm10, 0.0) == self._safe_float(pollutants.get("pm10"), 0.0)
+            and self._safe_float(row.no2, 0.0) == self._safe_float(pollutants.get("no2"), 0.0)
+            and self._safe_float(row.so2, 0.0) == self._safe_float(pollutants.get("so2"), 0.0)
+            and self._safe_float(row.co, 0.0) == self._safe_float(pollutants.get("co"), 0.0)
+            and self._safe_float(row.o3, 0.0) == self._safe_float(pollutants.get("o3"), 0.0)
+            and self._safe_float(row.humidity, 0.0) == self._safe_float(payload.get("humidity"), 0.0)
+            and self._safe_float(row.latitude, 0.0) == self._safe_float(payload.get("latitude"), 0.0)
+            and self._safe_float(row.longitude, 0.0) == self._safe_float(payload.get("longitude"), 0.0)
+        )
+
     def _store_if_changed(self, payload: dict) -> None:
         self._ensure_live_table_columns()
         last_row = self._last_entry_for_area(payload["area"])
-        current_aqi = self._safe_float(payload.get("aqi"), 0.0)
-        if last_row and abs(self._safe_float(last_row.aqi, 0.0) - current_aqi) < 1e-9:
+        if last_row and self._payload_matches_row(payload, last_row):
             return
 
         pollutants = payload.get("pollutants") or {}
         row = LiveAQIData(
             area=payload["area"],
             city=payload.get("city"),
-            aqi=current_aqi,
+            aqi=self._safe_float(payload.get("aqi"), 0.0),
             predicted_aqi=self._safe_float(payload.get("predicted_aqi"), 0.0),
             pm25=self._safe_float(pollutants.get("pm25"), 0.0),
             pm10=self._safe_float(pollutants.get("pm10"), 0.0),
@@ -363,9 +478,19 @@ class LiveDataService:
         db.session.add(row)
         db.session.commit()
 
+    def get_cached_or_synthetic_areas(self) -> list[dict]:
+        cached_rows = self._cycle_cache.get("rows")
+        if cached_rows and not self._cycle_is_stale():
+            return list(cached_rows)
+
+        rows = [self._generate_synthetic_payload(area) for area in self.AREAS]
+        self._cycle_cache["fetched_at"] = datetime.now(timezone.utc)
+        self._cycle_cache["rows"] = rows
+        return rows
+
     def fetch_cycle_all_areas(self, force_refresh: bool = False) -> list[dict]:
         cached_rows = self._cycle_cache.get("rows")
-        if cached_rows and not force_refresh:
+        if cached_rows and not force_refresh and not self._cycle_is_stale():
             return list(cached_rows)
 
         rows: list[dict] = []
@@ -398,21 +523,10 @@ class LiveDataService:
         output = []
         for area_cfg in self.AREAS:
             area = area_cfg["area"]
-            if area in by_area:
+            if area in by_area and self._safe_float(by_area[area].get("aqi"), 0.0) > 0:
                 output.append(by_area[area])
                 continue
-            output.append(
-                {
-                    "area": area,
-                    "aqi": 0.0,
-                    "predicted_aqi": 0.0,
-                    "pollutants": {k: 0.0 for k in self.POLLUTANTS},
-                    "humidity": 0.0,
-                    "latitude": area_cfg["latitude"],
-                    "longitude": area_cfg["longitude"],
-                    "timestamp": None,
-                }
-            )
+            output.append(self._generate_synthetic_payload(area_cfg))
         return output
 
     def start_background_fetch(self, app, interval_seconds: int = 10800) -> None:

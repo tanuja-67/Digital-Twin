@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   Bar,
@@ -12,13 +12,14 @@ import {
 } from "recharts";
 import { CircleMarker, MapContainer, Popup, TileLayer } from "react-leaflet";
 import "leaflet/dist/leaflet.css";
-import { fetchLiveData } from "../services/api.js";
+import { fetchLiveData, getCachedLiveData } from "../services/api.js";
+import { writeLiveDataCache } from "../services/liveDataStore.js";
 
 function getAqiStatus(aqi) {
   const value = Number(aqi || 0);
   if (value <= 50) return { label: "Good", color: "green" };
-  if (value <= 100) return { label: "Moderate", color: "orange" };
-  if (value <= 200) return { label: "Poor", color: "red" };
+  if (value <= 100) return { label: "Moderate", color: "#EF6C00" };
+  if (value <= 200) return { label: "Poor", color: "#C62828" };
   return { label: "Severe", color: "#546B41" };
 }
 
@@ -34,8 +35,8 @@ function formatTs(ts) {
 }
 
 export function Analysis() {
-  const [areas, setAreas] = useState([]);
-  const [loading, setLoading] = useState(true);
+  const [areas, setAreas] = useState(() => getCachedLiveData());
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
 
   const center = useMemo(() => {
@@ -48,25 +49,23 @@ export function Analysis() {
   }, [areas]);
 
   const loadLive = async (forceRefresh = false) => {
+    if (!forceRefresh) {
+      setAreas(getCachedLiveData());
+      return;
+    }
     try {
-      if (!areas.length || forceRefresh) setLoading(true);
+      setLoading(true);
       setError(null);
-      const rows = await fetchLiveData(forceRefresh);
-      setAreas(Array.isArray(rows) ? rows : []);
+      const rows = await fetchLiveData(true);
+      const nextRows = Array.isArray(rows) ? rows : [];
+      setAreas(nextRows);
+      if (nextRows.length) writeLiveDataCache(nextRows);
     } catch (e) {
       setError(e.message || "Failed to load live AQI data");
     } finally {
       setLoading(false);
     }
   };
-
-  useEffect(() => {
-    loadLive(false);
-    const timer = setInterval(() => {
-      loadLive(false);
-    }, 60 * 1000);
-    return () => clearInterval(timer);
-  }, []);
 
   const stats = useMemo(() => {
     if (!areas.length) {
@@ -122,7 +121,7 @@ export function Analysis() {
           Refresh all areas
         </button>
         <span style={{ color: "var(--ink-soft)", fontSize: "0.85rem" }}>
-          Auto refresh: 1 min | Backend cycle: 3 hours
+          Values refresh every 3 hours | Click refresh to fetch latest cycle
         </span>
         <Link
           to="/station-trend"
@@ -140,7 +139,7 @@ export function Analysis() {
         </Link>
       </section>
 
-      {loading && <p style={{ color: "var(--ink-soft)", margin: 0 }}>Loading live AQI data...</p>}
+      {loading && <p style={{ color: "var(--ink-soft)", margin: 0 }}>Refreshing live AQI data...</p>}
 
       {error && (
         <p style={{ color: "#546B41", margin: 0 }}>

@@ -1,4 +1,5 @@
 import axios from "axios";
+import { getInstantLiveData, writeLiveDataCache } from "./liveDataStore.js";
 
 const client = axios.create({
   baseURL: "",
@@ -14,10 +15,16 @@ async function request(path, options = {}) {
       data: options.body,
       params: options.params,
       headers: options.headers,
+      timeout: options.timeout,
     });
     return response.data;
   } catch (error) {
-    const message = error?.response?.data?.error || error?.message || "Request failed";
+    const data = error?.response?.data;
+    const message =
+      (typeof data === "object" && data?.error) ||
+      (typeof data === "string" && data) ||
+      error?.message ||
+      "Request failed";
     throw new Error(message);
   }
 }
@@ -49,6 +56,10 @@ export function fetchZoneSummary() {
   return request("/api/air-quality/zones");
 }
 
+export function fetchAqiByDate(date) {
+  return request("/api/air-quality/by-date", { params: { date } });
+}
+
 export function fetchZonePollutants() {
   return request("/api/air-quality/zones-pollutants");
 }
@@ -73,9 +84,22 @@ export function postReading(body) {
 }
 
 export function fetchLiveData(refresh = false) {
+  if (!refresh) {
+    return Promise.resolve(getInstantLiveData());
+  }
   return request("/api/live-data", {
-    params: { refresh: refresh ? 1 : 0 },
+    params: { refresh: 1 },
+    timeout: 60000,
+  }).then((rows) => {
+    if (Array.isArray(rows) && rows.length) {
+      writeLiveDataCache(rows);
+    }
+    return rows;
   });
+}
+
+export function getCachedLiveData() {
+  return getInstantLiveData();
 }
 
 export function fetchLiveHistory(city, limit = 30) {

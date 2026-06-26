@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import {
   Bar,
   BarChart,
@@ -8,7 +8,7 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { fetchLiveData, simulateIntervention } from "../services/api.js";
+import { fetchLiveData, getCachedLiveData, simulateIntervention } from "../services/api.js";
 
 const INTERVENTION_OPTIONS = [
   { key: "industrialScrubbers", label: "Industrial Scrubbers" },
@@ -37,43 +37,38 @@ function Card({ children, style }) {
 }
 
 export function InterventionPage() {
-  const [areas, setAreas] = useState([]);
-  const [stationName, setStationName] = useState("");
+  const [areas, setAreas] = useState(() =>
+    getCachedLiveData().map((row) => ({
+      name: row.area,
+      city: row.city || "Hyderabad",
+    }))
+  );
+  const [stationName, setStationName] = useState(() => getCachedLiveData()[0]?.area || "");
   const [selectedInterventions, setSelectedInterventions] = useState([]);
   const [result, setResult] = useState(null);
-  const [loadingStations, setLoadingStations] = useState(true);
+  const [loadingStations, setLoadingStations] = useState(false);
   const [loadingSimulate, setLoadingSimulate] = useState(false);
   const [error, setError] = useState(null);
 
-  useEffect(() => {
-    let mounted = true;
-
-    async function loadData() {
-      try {
-        setLoadingStations(true);
-        setError(null);
-        const liveRows = await fetchLiveData(false);
-        const areasData = (Array.isArray(liveRows) ? liveRows : []).map((row) => ({
-          name: row.area,
-          city: row.city || "Hyderabad",
-        }));
-        if (!mounted) return;
-        setAreas(areasData);
-        if (areasData.length > 0) {
-          setStationName(areasData[0].name);
-        }
-      } catch (e) {
-        if (mounted) setError(e.message || "Failed to load simulation data");
-      } finally {
-        if (mounted) setLoadingStations(false);
+  const refreshAreas = async () => {
+    try {
+      setLoadingStations(true);
+      setError(null);
+      const liveRows = await fetchLiveData(true);
+      const areasData = (Array.isArray(liveRows) ? liveRows : []).map((row) => ({
+        name: row.area,
+        city: row.city || "Hyderabad",
+      }));
+      setAreas(areasData);
+      if (areasData.length > 0) {
+        setStationName(areasData[0].name);
       }
+    } catch (e) {
+      setError(e.message || "Failed to load simulation data");
+    } finally {
+      setLoadingStations(false);
     }
-
-    loadData();
-    return () => {
-      mounted = false;
-    };
-  }, []);
+  };
 
   const onToggleIntervention = (key) => {
     setSelectedInterventions((prev) =>
@@ -113,10 +108,25 @@ export function InterventionPage() {
           <p style={{ margin: 0, color: "rgba(84,107,65,0.78)", fontSize: "0.9rem" }}>
             Select one live area, choose multiple interventions, and run simulation from latest live AQI.
           </p>
+          <button
+            type="button"
+            onClick={refreshAreas}
+            disabled={loadingStations}
+            className="theme-button floating-lift"
+            style={{
+              justifySelf: "start",
+              borderRadius: 10,
+              padding: "8px 12px",
+              fontWeight: 700,
+              cursor: loadingStations ? "not-allowed" : "pointer",
+            }}
+          >
+            {loadingStations ? "Refreshing..." : "Refresh all areas"}
+          </button>
         </div>
       </Card>
 
-      {loadingStations && <div style={{ color: "rgba(84,107,65,0.78)" }}>Loading live areas...</div>}
+      {loadingStations && <div style={{ color: "rgba(84,107,65,0.78)" }}>Refreshing live areas...</div>}
       {error && <div style={{ color: "#546B41" }}>{error}</div>}
 
       <Card>

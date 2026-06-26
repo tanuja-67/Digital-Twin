@@ -113,6 +113,76 @@ class AirQualityService:
             return None
         return self._aqi_record_to_dict(row)
 
+    def get_aqi_by_date(self, date_str: str) -> dict:
+        target_day = parse_date(date_str).strftime("%Y-%m-%d")
+
+        rows = (
+            AQIData.query.options(joinedload(AQIData.station))
+            .order_by(AQIData.station_id.asc(), AQIData.date.desc())
+            .all()
+        )
+
+        latest_by_station: dict[int, AQIData] = {}
+        for row in rows:
+            if not row.date:
+                continue
+            if row.date.strftime("%Y-%m-%d") != target_day:
+                continue
+            if row.station_id not in latest_by_station:
+                latest_by_station[row.station_id] = row
+
+        data = []
+        for row in latest_by_station.values():
+            station = row.station
+            if not station:
+                continue
+            data.append(
+                {
+                    "station_name": station.name,
+                    "aqi": round(float(row.final_aqi), 2)
+                    if row.final_aqi is not None
+                    else None,
+                    "latitude": station.latitude,
+                    "longitude": station.longitude,
+                    "zone": station.zone,
+                }
+            )
+
+        data.sort(key=lambda item: item["station_name"])
+
+        if not data:
+            return {
+                "data": [],
+                "summary": {
+                    "average_aqi": None,
+                    "best_station": None,
+                    "worst_station": None,
+                },
+                "message": "No AQI data found for the selected date",
+            }
+
+        valid = [item for item in data if item["aqi"] is not None]
+        average_aqi = (
+            round(sum(item["aqi"] for item in valid) / len(valid), 2) if valid else None
+        )
+        best = min(valid, key=lambda item: item["aqi"])
+        worst = max(valid, key=lambda item: item["aqi"])
+
+        return {
+            "data": data,
+            "summary": {
+                "average_aqi": average_aqi,
+                "best_station": {
+                    "name": best["station_name"],
+                    "aqi": best["aqi"],
+                },
+                "worst_station": {
+                    "name": worst["station_name"],
+                    "aqi": worst["aqi"],
+                },
+            },
+        }
+
     def get_zone_summary(self) -> list[dict]:
         rows = (
             db.session.query(

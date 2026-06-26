@@ -1,9 +1,15 @@
+import { useEffect } from "react";
 import { NavLink } from "react-router-dom";
+import { getInstantLiveData, writeLiveDataCache } from "../services/liveDataStore.js";
 
 const SDG_LOGO_URL = "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcTHB8sDriPtzTFPNsiMPSlFXapZdqc_MZEBUA&s";
 const COLLEGE_LOGO_URL = "https://media.licdn.com/dms/image/v2/D560BAQFPgYBnm3XUZg/company-logo_200_200/B56ZtGiy67K4AI-/0/1766415085896/vnrvjiethyd_logo?e=2147483647&v=beta&t=yqsl41tWptE6pYcE-z3At5gIaufdfTa3EuEw7uyenc0";
 
 export function Layout({ children }) {
+  useEffect(() => {
+    writeLiveDataCache(getInstantLiveData());
+  }, []);
+
   return (
     <div className="app-shell">
       <section
@@ -35,6 +41,7 @@ export function Layout({ children }) {
             </p>
             <nav className="nav-row">
               <NavLink className={navLinkClass} to="/" end>Live Data</NavLink>
+              <NavLink className={navLinkClass} to="/historical">Historical</NavLink>
               <NavLink className={navLinkClass} to="/station-trend">Trends</NavLink>
               <NavLink className={navLinkClass} to="/map">Map</NavLink>
               <NavLink className={navLinkClass} to="/intervention">Intervention</NavLink>

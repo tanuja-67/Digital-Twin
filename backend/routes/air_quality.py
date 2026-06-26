@@ -70,6 +70,21 @@ def get_latest_station_aqi():
     return jsonify(latest), 200
 
 
+@air_quality_bp.get("/by-date")
+def get_aqi_by_date():
+    date_str = request.args.get("date", "").strip()
+    if not date_str:
+        return (
+            jsonify({"error": "date query param is required in YYYY-MM-DD format"}),
+            400,
+        )
+    try:
+        result = _service.get_aqi_by_date(date_str)
+    except ValueError:
+        return jsonify({"error": "invalid date format, expected YYYY-MM-DD"}), 400
+    return jsonify(result), 200
+
+
 @air_quality_bp.get("/zones")
 def get_zone_summary():
     summary = _service.get_zone_summary()

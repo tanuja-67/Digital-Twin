@@ -1,7 +1,8 @@
 ﻿import { useEffect, useMemo, useState } from "react";
 import { CircleMarker, MapContainer, Popup, TileLayer } from "react-leaflet";
 import "leaflet/dist/leaflet.css";
-import { fetchLiveData, simulateIntervention } from "../services/api.js";
+import { fetchLiveData, getCachedLiveData, simulateIntervention } from "../services/api.js";
+import { writeLiveDataCache } from "../services/liveDataStore.js";
 
 const INTERVENTIONS = [
   { key: "industrialScrubbers", label: "Industrial Scrubbers" },
@@ -10,18 +11,21 @@ const INTERVENTIONS = [
   { key: "verticalGardens", label: "Vertical Gardens" },
 ];
 
+const AQI_SCALE = [
+  { max: 50, label: "Good", color: "#2E7D32" },
+  { max: 100, label: "Moderate", color: "#EF6C00" },
+  { max: 200, label: "Poor", color: "#C62828" },
+  { max: Infinity, label: "Severe", color: "#546B41" },
+];
+
 function getAqiColor(aqi) {
   const n = Number(aqi ?? 0);
-  if (n <= 50) return "#2E7D32";
-  if (n <= 100) return "#EF6C00";
-  return "#C62828";
+  return AQI_SCALE.find((step) => n <= step.max)?.color || AQI_SCALE[AQI_SCALE.length - 1].color;
 }
 
 function getAqiLabel(aqi) {
   const n = Number(aqi ?? 0);
-  if (n <= 50) return "Good";
-  if (n <= 100) return "Poor";
-  return "Bad";
+  return AQI_SCALE.find((step) => n <= step.max)?.label || AQI_SCALE[AQI_SCALE.length - 1].label;
 }
 
 function formatNum(v) {
@@ -55,9 +59,20 @@ function LegendItem({ color, label }) {
   );
 }
 
+function parseLiveRows(rows) {
+  return (Array.isArray(rows) ? rows : []).map((row) => ({
+    name: row.area,
+    city: row.city || "Hyderabad",
+    latitude: Number(row.latitude),
+    longitude: Number(row.longitude),
+    aqi: Number(row.aqi ?? 0),
+    predicted_aqi: Number(row.predicted_aqi ?? 0),
+  }));
+}
+
 export function MapPage() {
-  const [stations, setStations] = useState([]);
-  const [loading, setLoading] = useState(true);
+  const [stations, setStations] = useState(() => parseLiveRows(getCachedLiveData()));
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [selected, setSelected] = useState("");
   const [activeTab, setActiveTab] = useState("info");
@@ -65,35 +80,21 @@ export function MapPage() {
   const [simulationResults, setSimulationResults] = useState({});
   const [simulationLoading, setSimulationLoading] = useState({});
 
-  useEffect(() => {
-    let active = true;
-    async function load() {
-      try {
-        setLoading(true);
-        setError(null);
-        const rows = await fetchLiveData(false);
-        const parsed = (Array.isArray(rows) ? rows : []).map((row) => ({
-          name: row.area,
-          city: row.city || "Hyderabad",
-          latitude: Number(row.latitude),
-          longitude: Number(row.longitude),
-          aqi: Number(row.aqi ?? 0),
-        }));
-        if (!active) return;
-        setStations(parsed);
-        if (parsed.length > 0) setSelected(parsed[0].name);
-      } catch (e) {
-        if (active) setError(e.message || "Failed to load map data");
-      } finally {
-        if (active) setLoading(false);
-      }
+  const refreshMapData = async () => {
+    try {
+      setLoading(true);
+      setError(null);
+      const rows = await fetchLiveData(true);
+      const parsed = parseLiveRows(rows);
+      setStations(parsed);
+      if (parsed.length) writeLiveDataCache(rows);
+      if (parsed.length > 0) setSelected(parsed[0].name);
+    } catch (e) {
+      setError(e.message || "Failed to refresh map data");
+    } finally {
+      setLoading(false);
     }
-
-    load();
-    return () => {
-      active = false;
-    };
-  }, []);
+  };
 
   const center = useMemo(() => [17.385, 78.4867], []);
 
@@ -146,14 +147,40 @@ export function MapPage() {
     runSimulation(selected);
   }, [selected, simulationResults, simulationLoading]);
 
+  useEffect(() => {
+    if (!selectedStation?.name) return;
+    setSimulationResults((prev) => {
+      if (!prev[selectedStation.name]) return prev;
+      const next = { ...prev };
+      delete next[selectedStation.name];
+      return next;
+    });
+  }, [selectedStation?.name, selectedStation?.aqi]);
+
   const panelResult = selectedStation ? simulationResults[selectedStation.name] : null;
   const panelLoading = selectedStation ? simulationLoading[selectedStation.name] : false;
 
   return (
     <section style={{ display: "grid", gap: 12, minHeight: "100vh" }}>
       <h2 style={{ margin: 0, fontSize: "1.1rem", color: "#1F2A17" }}>AQI Analytics Dashboard</h2>
+      <button
+        type="button"
+        onClick={refreshMapData}
+        disabled={loading}
+        style={{
+          justifySelf: "start",
+          borderRadius: 10,
+          padding: "8px 12px",
+          border: "1px solid rgba(84,107,65,0.3)",
+          background: "#FFF8EC",
+          fontWeight: 700,
+          cursor: loading ? "not-allowed" : "pointer",
+        }}
+      >
+        {loading ? "Refreshing..." : "Refresh all areas"}
+      </button>
 
-      {loading && <div style={{ color: "#2F3E24" }}>Loading live AQI telemetry...</div>}
+      {loading && <div style={{ color: "#2F3E24" }}>Refreshing live AQI telemetry...</div>}
       {error && <div style={{ color: "#1F2A17" }}>{error}</div>}
 
       <div style={{ display: "grid", gridTemplateColumns: "repeat(6, minmax(0, 1fr))", gap: 10 }}>
@@ -214,8 +241,9 @@ export function MapPage() {
             <div style={{ fontWeight: 700, marginBottom: 4 }}>AQI Legend</div>
             <div style={{ display: "grid", gap: 4 }}>
               <LegendItem color="#2E7D32" label="Good (0-50)" />
-              <LegendItem color="#EF6C00" label="Poor (51-100)" />
-              <LegendItem color="#C62828" label="Bad (101+)" />
+              <LegendItem color="#EF6C00" label="Moderate (51-100)" />
+              <LegendItem color="#C62828" label="Poor (101-200)" />
+              <LegendItem color="#546B41" label="Severe (201+)" />
             </div>
           </div>
         </div>
